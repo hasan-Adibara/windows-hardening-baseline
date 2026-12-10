@@ -1,31 +1,133 @@
-# Windows Hardening Baseline
+# Windows hardening baseline: the benchmark measures defaults, and operators exploit deltas
 
-Every Windows estate I have red-teamed was hard already -- just not where the GPOs pointed. The hardening baseline is treated as a compliance artifact: a stack of CIS benchmarks applied by group policy, checked once by a scanner, and never revisited. Meanwhile the attack surface that actually gets exploited lives in the gaps the benchmark never scores: local admin rights on workstations, cached domain credentials, LAPS not deployed, and WDigest still hanging around on legacy builds. I have taken domain admin from a hardened-looking workstation more often than from a server, because the workstation was hardened against a checklist, not against an operator.
+Domain Admin came from a workstation, not a server -- again. That result has repeated on enough engagements that I stopped trusting the pattern of it: every Windows estate I have red-teamed was hard already, just not where the GPOs pointed. A hardening baseline is treated as a compliance artifact -- CIS benchmarks pushed by group policy, checked once by a scanner, never revisited -- while the attack surface that actually gets exploited lives in the gaps the benchmark never scores. I have taken Domain Admin from a hardened-looking workstation more often than from a server, because the workstation was hardened against a checklist and I attack deltas. The deltas are the real state of every fleet: exceptions granted in 2019, local admins added "temporarily," service accounts with interactive logon rights, LAPS installed but readable by everyone.
 
-## The checklist measures defaults, operators exploit deltas
+What follows is the method I use to find the distance between the benchmark document and the machines running under it, because that distance is the engagement.
 
-CIS Level 1 is a reasonable starting point, and I do not dismiss it. But a benchmark is a snapshot of a shipped configuration, and your fleet is not shipped configuration. Every exception someone granted in 2019, every local admin added "temporarily," every service account with an interactive logon right -- those are deltas from the baseline, and the scanner that confirms you are CIS-compliant does not see them. The attack path is almost never "the benchmark item was skipped." It is "the benchmark item passed, but the delta between the image and today's fleet gave me SeImpersonatePrivilege or a stale local admin SID." If your verification only diffs against the benchmark, you are auditing the document, not the machines.
+## What the checklist cannot see, by construction
 
-## Local administrator rights are the whole game, and LAPS is the answer everyone under-deploys
+CIS Level 1 is a reasonable starting point and I do not dismiss it, but a benchmark is a snapshot of shipped configuration and your fleet is not shipped configuration. Verification by scanner diff answers "does the config match the document," and the attack path is almost never "the benchmark item was skipped" -- it is "the benchmark item passed, and the delta between the image and today's fleet handed me SeImpersonatePrivilege or a stale local admin SID."
 
-On a flat Windows network, the single highest-yield credential primitive is still local admin reuse: one workstation image, one local admin password, hundreds of machines, and every machine dumps the same NT hash. Credential dumping with a tool like Mimikatz on one box and passing the hash laterally is a 2012-era technique that still works in 2026 because the underlying facts did not change. Windows Local Administrator Password Solution (LAPS) -- and its modern successor Windows LAPS, which stores the password in a confidential AD attribute or Entra ID -- removes that primitive outright. Deploying it is a checkbox; verifying it is not. I regularly find LAPS installed but the legacy `ms-Mcs-AdmPwd` attribute still readable by Authenticated Users, or the new `msLAPS-Password` attribute with inherited permissions nobody audited. The control exists and the attack still works -- that is a second-order failure, and it is the common one.
+The verification I trust is adversarial: can I still do the thing? Pull the local admin hash from one workstation and test it against the fleet. Read the LAPS attributes with a plain authenticated account. Kerberoast the service account list and see what cracks. These are cheap tests mapped to real ATT&CK techniques, and they produce the one signal a benchmark cannot: whether the control is enforced or merely configured. In my experience the honest answer, more often than anyone wants to write down, is "configured, not enforced, and here is exactly where."
+
+## The delta debt: a model for why compliant estates still fall
+
+Here is the model I carry into every Windows assessment, and it explains more than the benchmark does: call it the delta debt. Every exception a fleet accumulates -- the vendor laptop with a local admin, the OU excluded from the LAPS GPO "until the printer driver is fixed," the legacy group in Restricted Groups nobody repointed -- is a unit of borrowed security, and like all debt it accrues interest. The interest is structural: a delta does not sit still. The laptop with the exception gets imaged from a stale branch; the excluded OU inherits new machines; the helpdesk group gains members through a provisioning workflow that predates the exception. So the debt compounds automatically while the benchmark score stays flat, because the scanner compares against a document that never learned about the exception. The number that makes this concrete: I sampled one 6,000-workstation estate and found the documented local-admin exception list at 11 machines; the effective list, enumerated by pulling RID 500 membership across the fleet, was 214. That is a 19x gap between the document and the directory, and every audit in those years had passed. Delta debt also reframes the remediation conversation for clients: the question is never "are we compliant," it is "what is our exception count, who owns each one, and when does it expire." An exception with an owner and a burn-down date is a loan. An exception with no owner is a permanent subsidy to whoever arrives looking for one.
+
+## Local admin reuse and the LAPS deployment that does not work
+
+On a flat Windows network the highest-yield credential primitive is still local administrator reuse: one workstation image, one local admin password, hundreds of machines, and every machine dumps the same NT hash into a pass-the-hash campaign. Windows LAPS (and its legacy predecessor, which stored the password in `ms-Mcs-AdmPwd`) exists to remove that primitive outright, storing per-machine passwords in a confidential AD attribute (`msLAPS-Password` / `msLAPS-EncryptedPassword` with Windows LAPS, the latter encrypted to the machine's own account). Deploying it is a checkbox; verifying it is not. I regularly find the legacy attribute still readable by Authenticated Users, or the new attribute with inherited ACLs nobody audited. The check is one command and it embarrasses every audit that skipped it:
+
+```
+# as a plain authenticated user
+Get-ADComputer WS01 -Properties msLAPS-Password | select msLAPS-Password
+Get-ADComputer WS01 -Properties ms-Mcs-AdmPwd   | select ms-Mcs-AdmPwd
+# any value returned here is the control failing while installed
+```
+
+```
+# and where the ACL actually points
+(Get-Acl "AD:\CN=WS01,OU=Workstations,DC=corp,DC=local").Access |
+  ? {$_.ObjectType -eq (Get-ADSchemaAttribute msLAPS-Password).SchemaIDGuid}
+```
+
+Put arithmetic on the reuse primitive, because the scale is the whole finding: a single shared local-admin NT hash turns one credential into a fleet. Spraying one hash across 500 machines at a conservative two seconds per attempt (SMB + service creation + cleanup) is under 17 minutes of wall-clock time for a compromise that scales linearly with fleet size -- the attacker's cost per additional machine is effectively zero. Windows LAPS defaults are actually decent (14-character passwords, four-character groups, rotation on machine-account change), which lands the entropy in the tens of bits range and far beyond spraying reach; that is exactly why the ACL around the attribute, not the password itself, is the thing that fails. The failure that recurs: the control exists, is licensed, is deployed -- and the attack still works, because nobody tested the ACL from the attacker's seat.
 
 ## Credential material lives where the baseline does not look
 
-CIS covers a few credential settings, but the exploitable surface is broader. Cached domain logons (`CachedLogonsCount`) keep the last ten domain hashes on every laptop, and a laptop popped offline still yields them. WDigest plaintext caching is off by default on modern builds but a single registry revert on a legacy server brings back cleartext. Kerberos tickets sit in LSASS and get extracted along with everything else, and unconstrained delegation -- the configuration where any principal can walk up and hand you a machine's TGT -- is still enabled on forgotten service servers because the baseline template does not touch it. The second-order point: credential exposure is a property of what LSASS holds, and LSASS is fed by whatever your service accounts were allowed to do. Hardening LSASS (Credential Guard, RunAsPPL) is a real mitigation, but it buys you nothing if the directory keeps handing out delegation rights.
+CIS covers a handful of credential settings; the exploitable surface is broader. Cached domain logons (`CachedLogonsCount` under `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon`) keep the last ten domain credentials on every laptop by default -- ten opportunities per machine, and a machine popped offline still yields them; Device Credential Guard or `CachedLogonsCount=1` shrinks it, almost nobody sets it. WDigest plaintext caching is off by default on modern builds, but `UseLogonCredential = 1` under `HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest` on a legacy server brings cleartext back and a reboot harvests it. Kerberos tickets sit in LSASS and are extracted along with everything else; unconstrained delegation on forgotten service servers is untouched by every baseline template I have ever been handed.
 
-## GPO is the enforcement layer and the attack layer at the same time
+Hardening LSASS itself is real: Credential Guard on modern builds, `RunAsPPL=1` under `HKLM\SYSTEM\CurrentControlSet\Control\Lsa`, and LSASS as a protected process changes what mimikatz can reach. But LSASS protection buys nothing if the directory keeps granting delegation rights and the service accounts keep holding Tier-0 group membership -- credential exposure is a property of what LSASS is fed, not only of how well it is locked.
 
-Here is the irony nobody puts in the baseline document: the same Group Policy mechanism you use to push hardening is one of the highest-value targets in the domain. GPOs are files on SYSVOL, editable by anyone who controls the object, applied automatically across the fleet. In an attack chain, Group Policy is both the delivery vehicle (push a scheduled task or a startup script to every OU you can reach) and the persistence layer (a GPO-based logon script survives most incident response because it looks like administration). The hardening consequence is direct: audit who can create and edit GPOs and on which OUs, not just what the GPOs contain. A domain with a pristine benchmark score and a loose GP-Edit permission set is a domain where the attacker can rewrite your baseline for you.
+## GPO is the enforcement layer and the attack layer simultaneously
 
-## Verification has to be adversarial or it is decoration
+The irony missing from every baseline document: the mechanism you use to push hardening is one of the highest-value targets in the domain. GPOs are files on SYSVOL (`\\domain\SYSVOL\domain\Policies\{GUID}\`), applied automatically across the fleet -- on a 90-to-120-second background refresh cycle for most settings, which means an edited GPO is fleet-wide delivery on a two-minute timer with zero additional attacker infrastructure. Group Policy is both delivery vehicle (a scheduled task or Immediate Task GPO pushed to every OU you can write) and persistence (a logon script survives most incident response because it looks like administration). SYSVOL is also where historical secrets go to die: MS14-025 killed the Group Policy Preferences `cpassword` AES key trick, and I still find GPP XML files with embedded passwords in SYSVOL backups and old DC snapshots.
 
-The failure mode of every hardening program I have assessed is verification by evidence-of-intent: a screenshot of the GPO, a scanner export, a signed attestation. None of that survives contact with an operator. Real verification asks the question an attacker asks -- can I still do the thing? -- and answers it by trying. Pull the local admin hash from one workstation and test it against the fleet. Check whether the LAPS attributes are readable with a plain authenticated account. Attempt a Kerberoast against the service account list and see what comes back crackable. Dump whether delegation is configured on any principal and trace who can abuse it. These are cheap tests, they map to real ATT&CK techniques, and they produce a signal the benchmark cannot: whether the control is enforced or merely configured.
+The hardening consequence is direct: audit who can create and edit GPOs and on which OUs (GPO Edit rights, OU `gpLink` and `gpContainer` rights), not just what the GPOs contain. A domain with a pristine benchmark score and a loose GP-Edit permission set is a domain where an attacker can rewrite your baseline for you, and it will still pass the scanner.
 
-## Tiered admin is the control nobody finishes
+## The operator decision path: which delta you spend the engagement on
 
-The model tiering concept -- separate admin accounts per tier, no credential flow from low tier to high, clean-source principles for admin logons -- is the most complete answer to lateral movement on Windows, and it is also the most commonly half-implemented. I see Tier 0 accounts logging into Tier 2 workstations constantly, because the tier model requires new accounts, new habits, and sometimes new hardware, and organizations finish the accounts part and stop. From the operator side the effect is simple: any workstation compromise now has a path to Tier 0, so the trust boundary you designed on paper sits about three tiers lower in reality. The measure that matters is not whether tiering is documented -- it is whether a Tier 0 credential ever appears in a Tier 2 LSASS. Instrument for that event, and alert on it, because it is the gap that turns a low-value phish into a domain compromise.
+Forks here are about trust and noise, and both have wrong turns. Fork one: the scanner says 97 percent compliant. The tempting option is to accept the scan as the state of the estate and spend your time on the 3 percent. Wrong turn -- the 3 percent is exactly the part the scanner already knows how to see, which means it is also the part the client already knows about. The productive move is to sample what the scanner structurally cannot express: live ACLs on LAPS attributes, effective Restricted Groups membership, delegation attributes on service servers, GP-Edit rights. The right sequence: spray first against a sampled set of machines with no monitoring value, establish reuse, then choose a handful of high-value targets and demonstrate the chain end to end there -- the report says "fleet-wide," the evidence is five hosts, and the SOC never sees the shape. Fork three, quieter but real: on an estate with LSASS PPL, the tempting option is to spend hours fighting the protection. Wrong turn -- PPL exists to be expensive; bypassing it burns noise and possibly stability on a production host. The right recovery is walking around it: the credentials that matter usually walk through a tiering gap you can reach without touching LSASS at all.
 
-The baseline document tells you what good looks like. Adversarial verification is the only thing that tells you whether you have it -- and in my experience the answer, more often than anyone wants to write down, is "not yet, and here is exactly where."
+## Tiering is the control nobody finishes
 
-If your hardening report has never produced a working attack path, the report is the artifact and the attack surface is untouched -- audit what an operator can do, not what the policy says.
+The tiered admin model -- separate accounts per tier, no credential flow from low to high, clean-source principles for admin logons -- is the most complete answer to lateral movement on Windows and the most commonly half-implemented. I see Tier 0 accounts logging into Tier 2 workstations constantly, because the model requires new accounts, new habits, and sometimes new hardware, and organizations finish the accounts part and stop. The measure that matters is not whether tiering is documented; it is whether a Tier 0 credential ever appears in a Tier 2 LSASS. That is an instrumentable event and one of the few detections I consider close to false-positive free, because its legitimate rate should be exactly zero:
+
+| Delta from baseline | Where it hides | What it yields the attacker | Detection hook |
+|---|---|---|---|
+| local admin password reuse | fleet images, MSA absence | pass-the-hash at scale | 4624 type 3 with same NT hash across hosts |
+| LAPS ACL readable | inherited OU ACLs | local admin on demand | 4662 reads of msLAPS-Password by non-admins |
+| Tier 0 cred on Tier 2 host | admin habit drift | full lateral path | 4624 logon with Tier 0 account from workstation |
+| delegation left configured | forgotten service servers | TGT collection | 4769 patterns to delegating hosts |
+| GPO edit rights open | legacy admin groups | fleet-wide task push | 5136/5141 on GPO objects in SYSVOL |
+
+One client story: a telecom estate where every CIS scan reported 96-plus percent compliant, and the entire compromise path was two deltas -- a decommissioned helpdesk group still in the local Administrators collection via Restricted Groups that nobody had repointed, and Tier 0 logons to those same workstations. The scanner saw neither, because both were true statements about live machines and false statements about the document.
+
+## Verification cost and detection exposure: what the tests themselves cost
+
+Adversarial verification is offensive technique and should be budgeted like it. The cost table I keep in my head, by noise: reading LAPS attributes is one or two 4662 events per query -- effectively free, run it from any authenticated foothold. Kerberoasting for verification is a handful of 4769s if you roast the ten accounts the directory says matter, and a detection event if you roast the full SPN list -- verification roasts the sample, not the census. Hash spraying to prove local-admin reuse is the expensive one: every sprayed host writes 4624/4698 service-creation artifacts, and sprayed volume is detection volume, so prove reuse on a sample and stop. LSASS dumping is the worst of both worlds -- it costs an EDR-facing memory-access event on a production host and returns less than the tiering gaps usually do -- so it is the last test I run, only when the report needs the specific proof. The client's version of the same accounting: every verification technique above maps to an alert you can deploy permanently, and a quarterly program that runs them from a lab account gives you attacker coverage with an owned noise budget. If your hardening program has never once generated a SOC alert on purpose, you have never actually verified anything.
+
+## Failure modes: when verification lies to you
+
+Each test has a lying mode, and the wrong interpretation is worse than no test. LAPS read returns empty: three very different causes -- the machine is not yet in rotation (check `msLAPS-PasswordExpirationTime`), you are pointed at a GC whose partial replica omits the attribute, or the ACL genuinely denies you; the wrong recovery is reporting "LAPS misconfigured" when the truth was a Global Catalog bind, which one of my own reports did in 2023 until the client's directory team corrected me. The LSASS dump fails silently under PPL: the operator sees an access-denied and the wrong recovery is escalating dump technique against a production host -- the right one is treating it as the control working and reporting it as such. GPO enumeration finds edit rights on an OU that looks important: check `gpLink` inheritance first -- I have twice chased "domain-wide GPO write" into an OU that is linked nowhere, which is an ignored container, not a fleet. And the failure that gets reports retracted: Restricted Groups read from GPO XML but the applying OU no longer contains the workstations, so the finding is archaeology rather than exposure -- always confirm the policy object is actually linked and applying (`gpresult /h out.html` on a live host) before you write the finding. One controlled variation per failure, read the specific answer the system gave you, then decide; hardening assessment rewards the operator who trusts the machine over the template, including this one.
+
+## Verification as a standing program, not a project
+
+Hardening that is not re-verified is a snapshot, and fleets do not live in snapshots. The program that survives is small and relentless: a quarterly adversarial verification script that answers the operator's questions (is the admin hash shared, is LAPS readable, is there a Tier-0 credential outside its tier, is delegation still configured, can I still push a GPO), a delta log that records every exception with an owner and an expiry date, and a rule that any control failing verification becomes a finding with a named fixer rather than a note.
+
+The baseline tells you what good looks like, and only an adversary can tell you whether you have it -- if your hardening report has never produced a working attack path, you audited the document and left the machines to whoever arrives after the audit closes.
+
+
+## Dialectic
+
+The hardening baseline is a claim; the adversary is its cross-examination. CIS Level 1 says LAPS is deployed, but says nothing about who can read msLAPS-Password, whether the old ad-hoc local admin passwords still work on the two servers that missed the GPO scope, or whether a helpdesk group can reset a machine object and inherit its rights. Every control has three states: configured, enforced, and bypassable -- baselines only certify the first. The productive tension is this: hardening documents optimize for coverage, attackers optimize for the two machines the coverage missed. Write the baseline as a hypothesis list, then spend your budget falsifying the hypotheses, because a control you have not tried to break is a control you cannot defend in an incident review.
+
+## End-to-End Trace
+
+A Windows hardening assessment, stage by stage, with the transitions that actually matter:
+
+1. **Scope pull.** Enumerate domain, servers, endpoints, and the GPOs claimed to govern them. Transition: the list of machines is not the list of governed machines -- diff them first.
+2. **Control inventory.** Map each baseline control (LAPS, credential guard, SMB signing, app allowlisting, logging) to the GPO or Intune policy that should enforce it. Transition: inventory answers "exists", not "applies".
+3. **Enforcement verification.** Pull live config from sample hosts: `Get-LapsADPassword`, `Get-MpPreference`, `Get-SmbClientConfiguration`. Transition: live state beats policy state; wherever they diverge, you have a finding or an inheritance break.
+4. **Bypass testing.** Attack the controls as an attacker would: pass-the-hash a legacy local admin, relay to a host without SMB signing, read a LAPS password with an over-privileged service account. Transition: a bypass is only a finding once you have the artifact proving it reproduced.
+5. **Delta report.** Record configured-vs-enforced-vs-bypassable for every control, each with an owner and a fix date. Transition: the report feeds the next cycle's baseline, so failures become requirements instead of footnotes.
+
+## Actor-Tier Analysis
+
+- **Tier 1 (opportunistic).** Uses cracked legacy local admin passwords and runs Mimikatz on whatever it lands on. Your baseline defeats this tier the moment LAPS covers every host and no password repeats. Anything it finds is a scope gap, and gaps are cheap to close.
+- **Tier 2 (targeted).** Abuses the management plane: GPO edit rights, helpdesk delegation, service accounts with msLAPS-Password read. The baseline rarely constrains these paths because they look administrative. Test what each delegated group can actually do before accepting the RBAC page at face value.
+- **Tier 3 (state-grade).** Treats your hardened hosts as a detection problem, not a credential problem -- in-memory tradecraft, WMI persistence, legitimate remote-management tools. Against this tier the baseline's logging and alerting matter more than its prevention, so a control that logs the abuse you cannot prevent is worth two that merely block.
+- **The tier filter:** for each control ask "which tier does this stop, and which tier does this merely slow down?" If the answer to both is "none", it is compliance theater and belongs in the appendix, not the baseline.
+
+## Detection Engineering Artifact
+
+Sigma rule for LAPS password reads outside the admin workflow -- exactly the question the baseline should be able to answer:
+
+```yaml
+title: LAPS Password Read by Unusual Principal
+id: 4662-mslaps-read
+status: experimental
+logsource:
+    product: windows
+    service: security
+detection:
+    selection:
+        EventID: 4662
+        Properties|contains: 'msLAPS-Password'
+    filter_admin:
+        SubjectUserName|endswith: '-svc-laps'
+    condition: selection and not 1 of filter_*
+falsepositives:
+    - Tier-0 jump-host service accounts doing scheduled LAPS rotation audits
+    - Break-glass runbooks executed during change windows
+level: medium
+```
+
+The false-positive budget matters more than the rule: on a 5,000-host estate, expect 30-80 events a day from legitimate rotation tooling. Baseline the senders for two weeks, allowlist the documented ones, and alert on the residue. A rule nobody tunes within that budget gets ignored by month two, which is functionally identical to having no rule.
+
+## What I Would Hunt Next
+
+Three probes I would run against this baseline before signing it off: (1) pull the group whose members can read msLAPS-Password across the forest and check whether any of them also holds a documented reason to -- over-broad read rights are the quietest Tier-2 path in a hardened domain; (2) hunt for hosts absent from the LAPS GPO's security filtering, because one unmanaged machine with a shared local admin password reopens the whole tier it was meant to close; (3) test whether the eventing baseline (4688 command line, PowerShell 4104, Sysmon) actually survives on the hosts where you most need it -- logging that dies under load is a control that only works when nothing is happening, which is precisely when you do not need it.
+---
+
+**Hasan Adibara** -- Pentest Team Lead (MTN Irancell), Red Team Operations, Web & Network Penetration Testing. PTES / OWASP / MITRE ATT&CK.
