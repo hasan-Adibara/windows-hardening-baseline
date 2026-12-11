@@ -1,0 +1,25 @@
+# Windows hardening baseline lab -- vulnerable-by-delta lab domain, ~60 min.
+# A deliberate lab AD: one DC + one workstation joined to it, LAPS deployed
+# with a wrong ACL, one Restricted Groups GPO pointing at a dead group, and
+# a documented exception list that lies. The POC's read-only checks target
+# this domain; nothing in the lab sprays or dumps.
+#
+# SETUP:
+#   1. python v5-poc\windows-hardening-baseline-poc.py --selftest
+#   2. Build (Hyper-V/VirtualBox, eval media):
+#      - DC01: Windows Server eval, dcpromo to lab.local, DHCP off
+#      - WS01, WS02: Windows 10/11 eval, domain-joined
+#   3. Deploy Windows LAPS GPO to the workstations OU, then BREAK it the
+#      documented-vs-effective way: grant Authenticated Users read on the
+#      msLAPS-Password schema attribute (lab-only!).
+#   4. GPO: Restricted Groups adding "Helpdesk-Legacy" to local Admins;
+#      then remove two workstations from the OU the GPO links to and add
+#      one machine locally to Administrators by hand.
+#   5. Verify the deltas:
+#      python v5-poc\windows-hardening-baseline-poc.py live
+#      Expect: effective RID-500 list larger than the documented exceptions;
+#      LAPS attribute readable by a plain authenticated user.
+#
+# WHAT THIS LAB TEACHES: the benchmark scores the document; the directory
+# keeps the truth. The distance between them is countable, and it is the
+# engagement.
